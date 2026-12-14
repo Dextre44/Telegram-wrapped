@@ -1,11 +1,15 @@
 
 import os
-import logging
 import json
+import logging
+
+from aiohttp import web
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import (
     Message,
+    Update,
     InlineKeyboardMarkup,
     InlineKeyboardButton
 )
@@ -15,11 +19,19 @@ from aiogram.client.default import DefaultBotProperties
 logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.getenv("BOT_TOKEN")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+WEBHOOK_PATH = "/telegram-webhook"
+
+if not TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN")
+
+if not WEBHOOK_SECRET:
+    raise RuntimeError("Не задан WEBHOOK_SECRET")
 
 bot = Bot(
     token=TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-) if TOKEN else None
+)
 
 dp = Dispatcher()
 
@@ -100,18 +112,17 @@ async def help_menu(callback):
 async def receive_file(message: Message):
     document = message.document
 
-    if not document.file_name.lower().endswith(".json"):
+    if not document.file_name or not document.file_name.lower().endswith(".json"):
         await message.answer("❌ Нужен файл формата JSON.")
         return
 
-    if document.file_size > 20 * 1024 * 1024:
+    if document.file_size and document.file_size > 20 * 1024 * 1024:
         await message.answer("❌ Файл слишком большой. Максимум 20 МБ.")
         return
 
-    file = await bot.get_file(document.file_id)
-    downloaded = await bot.download_file(file.file_path)
-
     try:
+        file = await bot.get_file(document.file_id)
+        downloaded = await bot.download_file(file.file_path)
         data = json.load(downloaded)
 
         if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
@@ -136,13 +147,59 @@ async def receive_file(message: Message):
         await message.answer("❌ Не удалось обработать файл.")
 
 
-async def main():
-    if not TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN")
+async def health(request):
+    return web.Response(text="Telegram Wrapped is running!")
 
-    await dp.start_polling(bot)
+
+async def telegram_webhook(request):
+    secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+    )
+
+    if secret != WEBHOOK_SECRET:
+        raise web.HTTPUnauthorized()
+
+    try:
+        data = await request.json()
+        update = Update.model_validate(
+            data,
+            context={"bot": bot}
+        )
+        await dp.feed_update(bot, update)
+        return web.Response(text="OK")
+
+    except Exception:
+        logging.exception("Webhook processing error")
+        return web.Response(status=500)
+
+
+async def on_startup(app):
+    base_url = os.getenv("RENDER_EXTERNAL_URL")
+
+    if not base_url:
+        raise RuntimeError("RENDER_EXTERNAL_URL is missing")
+
+    await bot.set_webhook(
+        url=base_url + WEBHOOK_PATH,
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=dp.resolve_used_update_types()
+    )
+
+    logging.info("Telegram webhook configured")
+
+
+async def on_cleanup(app):
+    await bot.session.close()
+
+
+app = web.Application()
+app.router.add_get("/", health)
+app.router.add_post(WEBHOOK_PATH, telegram_webhook)
+
+app.on_startup.append(on_startup)
+app.on_cleanup.append(on_cleanup)
 
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    port = int(os.getenv("PORT", "10000"))
+    web.run_app(app, host="0.0.0.0", port=port)
